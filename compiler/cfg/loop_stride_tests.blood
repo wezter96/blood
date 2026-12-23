@@ -910,3 +910,15 @@ test "hoist_loop_guards blocks indirect slice writes and exposed or aliased star
     pi.blocks[3].insts.push(ls_i(compiler.BirOp.RtBufFromParts { dst: 22, elem_ty: 2, elem_size: 8, data: 1, len: 1, cap: 1 }))
     assert hoist_loop_guards(t_buf, pi).blocks.len() == 7
 }
+
+test "loop_guard copies no instruction that defines a view" {
+    let types = ls_types()
+    let view = types.len().to_u32()
+    types.push(compiler.BirTypeNode.View { elem: types.len().to_u32() - 1 })
+    let f = ls_filter(8, 2, 1, false, [])
+    let plain = f.blocks[1].insts[0]
+    assert lg_copyable(types, f, plain)
+    let reg = compiler.local_operands(plain.op).defs[0]
+    f.reg_types[reg.to_u64()] = view
+    assert !lg_copyable(types, f, plain)
+}

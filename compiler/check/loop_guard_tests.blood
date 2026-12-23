@@ -1,0 +1,73 @@
+/// A counted loop whose accumulator the prover cannot bound runs a copy without the overflow check
+/// when its trip count and starting value rule the overflow out, and the loop as written otherwise.
+namespace blood.check;
+
+priv const LGT_CASTS: str = "namespace std;\nfn std.u8.to_u64(x: u8) -> u64 = @intrinsic(\"cast\")\nfn std.u32.to_u64(x: u32) -> u64 = @intrinsic(\"cast\")\nnamespace p;\n"
+
+priv fn lgt_plan(src: str, want: str) -> compiler.BirFunction fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = blood.own.compile_probe_closed(std.text.concat(LGT_CASTS, src), want)?
+    assert p.verdict == "accepted"
+    let checked = blood.own.check_body_full(p.cfg.clone(), p.env, p.callees, Option<u32>.None)?
+    blood.link.plan_unit(checked, [], p.env)?.function
+}
+
+/// Checked and proved additions in `f`.
+priv fn lgt_adds(f: compiler.BirFunction) -> (u64, u64) {
+    let checked: u64 = 0
+    let proved: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is compiler.BirOp.Binary { op, .. } {
+                if op is compiler.BirBinOp.IntAddChecked { checked += 1 }
+                if op is compiler.BirBinOp.IntAddNoWrap { proved += 1 }
+            }
+        }
+    }
+    (checked, proved)
+}
+
+priv fn lgt_guarded(src: str, want: str) -> bool fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let f = lgt_plan(src, want)?
+    // The original keeps its check; the copy proves its cursor step and its sum.
+    let (checked, proved) = lgt_adds(f)
+    checked >= 1 && proved >= 3 && f.blocks.any(|b: compiler.BirBlock| -> bool { b.term is compiler.BirTerminator.Branch { weights: Option.Some(w), .. } && w.then_ppm == 10000 && w.else_ppm == 1 })
+}
+
+test "loop sum: a u32 sum into u64 is versioned on its trip count" {
+    assert lgt_guarded("fn f(v: [u32]) -> u64 { let s: u64 = 0; for x in v { s += x.to_u64() }; s }", "f")?
+    assert lgt_guarded("fn f(v: [u32]) -> u64 { let s: u64 = 0; for i in 0..v.len { let y = v[i]; s += y.to_u64() }; s }", "f")?
+}
+
+test "loop sum: a narrow count and a conditional sum are versioned" {
+    assert lgt_guarded("fn f(v: [u32]) -> u32 { let c: u32 = 0; for x in v { if x > 9 { c += 1 } }; c }", "f")?
+    assert lgt_guarded("fn f(v: [u32]) -> u64 { let s: u64 = 0; for x in v { if x > 9 { s += x.to_u64() } }; s }", "f")?
+}
+
+test "loop sum: a sum with an unknown start is versioned on that start too" {
+    assert lgt_guarded("fn f(v: [u32], start: u64) -> u64 { let s = start; for x in v { s += x.to_u64() }; s }", "f")?
+}
+
+test "loop sum: a loop with another trap, a full-width step or a call keeps one copy" {
+    assert !lgt_guarded("fn f(v: [u32], w: [u32]) -> u64 { let s: u64 = 0; for i in 0..v.len { let y = w[i]; s += y.to_u64() }; s }", "f")?
+    assert !lgt_guarded("fn f(v: [u64]) -> u64 { let s: u64 = 0; for x in v { s += x }; s }", "f")?
+    assert !lgt_guarded("fn g(x: u32) -> u32 { x }\nfn f(v: [u32]) -> u64 { let s: u64 = 0; for x in v { let y = g(x); s += y.to_u64() }; s }", "f")?
+}
+
+test "loop sum: a sum the prover already bounds keeps one copy" {
+    let f = lgt_plan("fn f(v: [u8]) -> u64 { let s: u64 = 0; for x in v { s += x.to_u64() }; s }", "f")?
+    assert lgt_adds(f).0 == 0
+    assert !lgt_guarded("fn f(v: [u8]) -> u64 { let s: u64 = 0; for x in v { s += x.to_u64() }; s }", "f")?
+}
+
+test "loop sum: each of two loops in a function gets its own copy" {
+    let f = lgt_plan("fn f(v: [u32], w: [u32]) -> u64 { let s: u64 = 0; for x in v { s += x.to_u64() }; let t: u64 = 0; for y in w { t += y.to_u64() }; s ^ t }", "f")?
+    let (checked, proved) = lgt_adds(f)
+    assert checked == 2 && proved >= 6
+}
+
+test "loop sum: a loop over wrapped integers still plans" {
+    let f = lgt_plan("struct Id { raw: u32 }\nfn f(v: [Id]) -> u64 { let s: u64 = 0; for x in v { let y = x.raw; s += y.to_u64() }; s }", "f")?
+    assert lgt_adds(f).0 == 1
+    let g = lgt_plan("struct Id { raw: u32 }\nfn f(v: [u32]) -> u64 { let s: u64 = 0; let last = Id { raw: 0 }; for x in v { last = Id { raw: x }; s += x.to_u64() }; let y = last.raw; s ^ y.to_u64() }", "f")?
+    assert lgt_adds(g).0 == 1
+}
