@@ -573,3 +573,35 @@ test "NativeCode.cast validates all BirCastKind families against bir_cast_ok and
         }
     }
 }
+
+test "ARM64 scalar entry returns before framing and promotes x0 directly" {
+    let m = xt_base()
+    let f = xt_fn(0, .None, [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }], 1,
+        [xt_slot(0, "n", 1, .ParamValue)], [1, 1, 2, 1], [
+            xt_block(0, [xt_load(0, 0), xt_const(1, .U64, 2), xt_bin(2, 1, .Lt, 0, 1)], spt_br(2, 1, 2)),
+            xt_block(1, [xt_load(3, 0)], spt_ret(3)),
+            xt_block(2, [], spt_ret(1)),
+        ])
+    let c = NativeCode { on: .Aarch64MacOs, memo: abi_memo(m) }
+    let shape = NativeShape { scalar: .Some(.U64), size: 8, n: 1 }
+    let sig = NativeSig { on: .Aarch64MacOs, ret: shape, args: [NativeArg { ty: 1, shape, lanes: [.Gp(0)] }] }
+    let sites = NativeProgram { owner: "" }
+    let syms: Vec<AsmSymbol> = []
+    let entries: Vec<Label> = []
+    let defs: Vec<u32> = []
+    let homes = NativeHomes {}
+    for _ in 0..5 { homes.cells.push(NativeHome { depth: 8, size: 8, align: 8 }) }
+    let frame = NativeFrame { homes, indirect: [false], bytes: 16, promoted: [.Gp(0)], callee_gp: 1, callee_gp_off: -16 }
+    let b = NativeBody { m, f, sites, syms, entries, defs, frame, dev: true }
+    let counted = NativeProgram { owner: "", steps: .Shared }
+    arm_entry_return(mut c, NativeBody { m, f, sites: counted, syms, entries, defs, frame, dev: true }, sig)
+    assert a64_len(c.a) == 0
+    arm_entry_return(mut c, b, sig)
+    assert a64_len(c.a) == 12
+    c.prologue(b, sig)
+    assert a64_finish(mut c.a)
+    assert a64t_word_at(c.a, 0) == 0xF100_081F
+    assert a64t_word_at(c.a, 1) == 0x5400_0042
+    assert a64t_word_at(c.a, 2) == 0xD65F_03C0
+    assert a64t_word_at(c.a, a64_len(c.a) / 4 - 1) == 0xAA00_03F3
+}

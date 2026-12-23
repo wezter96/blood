@@ -521,7 +521,16 @@ fn NativeCode.prologue(mut c: NativeCode, b: NativeBody, sig: NativeSig) {
             if loc is .Gp | .Fp {
                 let sz = b.slot(slot).size
                 require_native_mask(sz == 1 || sz == 2 || sz == 4 || sz == 8)
-                c.callee_load_mem(loc, b.local(slot), sz)
+                let arg = sig.args[i]
+                // Incoming GP lanes survive argument homing. Keep the stack copy
+                // for frame consumers, but avoid the store-to-load dependency.
+                if !c.x86() && sz == 8 && loc is .Gp(bit) && !arg.pointer && !arg.indirect &&
+                    arg.lanes.len() == 1 && arg.shape.left(0) == 8 && arg.lanes[0] is .Gp(j) && j < 8 {
+                    require_native_mask(bit < 10)
+                    mov_reg(mut c.a, arm64_xreg(19 + bit.to_u32()), arm64_xreg(j.to_u32()))
+                } else {
+                    c.callee_load_mem(loc, b.local(slot), sz)
+                }
             }
         }
     }
