@@ -281,12 +281,46 @@ priv fn NativeCode.terminator(mut c: NativeCode, b: NativeBody, ret: NativeShape
     }
 }
 
+/// A single unsigned parameter returned unchanged on a small-input edge.
+/// Keep the original entry intact for backedges and the general path.
+priv fn arm_entry_return(mut c: NativeCode, b: NativeBody, sig: NativeSig) {
+    if c.x86() || !b.dev || !(b.sites.steps is .Off) || b.frame.deadlines != 0 ||
+        b.f.budget is .Some || b.f.uses_arena || sig.env is .Some || sig.caller is .Some ||
+        sig.ret.sret || !(sig.ret.scalar is .Some(.U64)) || sig.args.len() != 1 || b.f.params.len() != 1 { return }
+    let arg = sig.args[0]
+    if arg.pointer || arg.indirect || !(arg.shape.scalar is .Some(.U64)) ||
+        arg.lanes.len() != 1 || !(arg.lanes[0] is .Gp(0)) || b.sites.glue.contains(arg.ty) { return }
+    let slot = b.f.params[0].slot
+    if !(b.f.slots[slot.to_u64()].kind is .ParamValue) { return }
+    let entry = b.f.blocks[0]
+    let .Branch { cond, then_bb, .. } = entry.term else { return }
+    if entry.insts.len() != 3 || then_bb.to_u64() >= b.f.blocks.len() { return }
+    let k: u64 = if entry.insts[0].op is .Const { .. } { 0 } else { 1 }
+    let .Const { dst: limit, value: .Scalar { scalar: .U64, bits } } = entry.insts[k].op else { return }
+    if bits > 4095 { return }
+    let .LoadPlace { dst: n, place } = entry.insts[1 - k].op else { return }
+    if place.root != slot || place.projections.len() != 0 { return }
+    let .Binary { dst, op: .Lt, lhs, rhs, operand_ty } = entry.insts[2].op else { return }
+    if dst != cond || lhs != n || rhs != limit || operand_ty != arg.ty { return }
+    let fast = b.f.blocks[then_bb.to_u64()]
+    let .Return { value, .. } = fast.term else { return }
+    if fast.insts.len() != 1 { return }
+    let .LoadPlace { dst: result, place: src } = fast.insts[0].op else { return }
+    if result != value || src.root != slot || src.projections.len() != 0 { return }
+    let slow = c.label()
+    cmp_imm(mut c.a, .X0, bits.to_u32())
+    b_cond(mut c.a, .Cs, slow)
+    ret_lr(mut c.a)
+    c.bind(slow)
+}
+
 /// The scan describes only this block. An edge, a call and a glue action
 /// all see memory in the same state. There is no machine IR or replay.
 priv fn NativeCode.body(mut c: NativeCode, b: NativeBody, sig: NativeSig) fails { NativeGap } {
     if b.f.blocks.len() == 0 { fail NativeGap.Inst(.MissingEntryBlock) }
     if !b.dev && (b.f.budget is .Some || b.f.uses_arena) { fail NativeGap.Place(.MissingBudgetOrArenaRuntime) }
     c.trap = c.label()
+    arm_entry_return(mut c, b, sig)
     c.prologue(b, sig)
     let at = b.frame.deadlines
     if at != 0 { c.enter_limits(at, b.f, b.sites.steps) }
