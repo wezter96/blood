@@ -1,0 +1,75 @@
+/// Starts a linked Git worktree's first build from the main checkout's private build cache, so it
+/// checks only what differs between the two trees.
+namespace blood.drive;
+
+/// The text of `path` after `prefix`, without its line end, or `None` when it has no such text.
+priv fn worktree_line(path: str, prefix: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? return .None
+    let text = std.bytes.to_str(raw.view_of()) ?? return .None
+    if !text.starts_with(prefix) { return .None }
+    .Some(text[prefix.len()..text.len()].trim().clone())
+}
+
+/// `path`, read off a file in `dir`, resolved.
+priv fn worktree_path(dir: str, path: str) -> Option<str> needs { std.os.Libc } {
+    checkout_resolve(if cli_split_root_in(std.path.host_flavor(), path).is_abs { path.clone() } else { "$dir/$path" })
+}
+
+/// The directory in the main checkout that stands where `project` stands in its linked worktree,
+/// or `None` when `project` is in no linked worktree. A `.git` file can name any repository, so
+/// the repository must name this worktree back, as Git requires.
+priv fn worktree_main_project(project: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let top = project.clone()
+    while !(std.sys.Fs.exists("$top/.git") ?? false) {
+        let cut = std.text.rfind(top, "/") ?? return .None
+        if cut == 0u64 { return .None }
+        top = top[0u64..cut].clone()
+    }
+    let git = worktree_path(top, worktree_line("$top/.git", "gitdir: ") ?? return .None) ?? return .None
+    let back = worktree_path(git, worktree_line("$git/gitdir", "") ?? return .None) ?? return .None
+    if back != "$top/.git" { return .None }
+    let common = worktree_path(git, worktree_line("$git/commondir", "") ?? return .None) ?? return .None
+    if !common.ends_with("/.git") { return .None }
+    .Some("${common[0u64..common.len() - 5u64]}${project[top.len()..project.len()]}")
+}
+
+/// Copies the regular files below `from` into the new directory `to`.
+priv fn worktree_copy_cache(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let name = entry.name
+        match entry.kind {
+            .File => { let _ = std.sys.Fs.copy_file_with("$from/$name", "$to/$name", std.sys.CopyOptions { overwrite: .FailIfExists })? }
+            .Dir => worktree_copy_cache("$from/$name", "$to/$name")?
+            _ => ()
+        }
+    }
+}
+
+/// Copies the main checkout's build cache to `cache_dir` when this is a linked worktree that has
+/// none yet and the main checkout's fits `request`. The copy is private: nothing is linked, and a
+/// later write in either tree stays there. A main checkout that is publishing right now, or whose
+/// cursor doesn't open, is left alone, and the build starts cold as it would without one.
+fn worktree_seed_build(db: str, cache_dir: str, request: blood.query.QueryRequest) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(cache_dir) ?? true { return false }
+    let project = checkout_resolve(cli_dot_blood_root(db) ?? return false) ?? return false
+    let at = std.text.rfind(cache_dir, ".blood/") ?? return false
+    let from = "${worktree_main_project(project) ?? return false}/${cache_dir[at..cache_dir.len()]}"
+    if !qv2_usable_seal(from, .Selection, request) { return false }
+    let tmp = "$cache_dir.seed.${std.sys.Process.pid()}.${std.rt.monotonic_ns()}"
+    let copied: bool = try {
+        let owner = std.sys.Fs.open("$from/cursor/owner", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move owner)
+        std.sys.Fs.lock(owner, .SharedNonBlocking)?
+        let pack = std.sys.Fs.open("$from/cache.lock", .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move pack)
+        std.sys.Fs.lock(pack, .SharedNonBlocking)?
+        std.sys.Fs.make_dir_all(k2_cache_dir(db))?
+        worktree_copy_cache(from, tmp)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if copied && qv2_open("$tmp/cursor") is .Ok(_) && (try std.sys.Fs.rename(tmp, cache_dir)).is_ok() { return true }
+    // A partial copy is never read, so failing to remove it costs only its space.
+    std.sys.Fs.remove_tree(tmp) ?? ()
+    false
+}

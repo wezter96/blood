@@ -14,6 +14,8 @@ blood load --stage-only .
 - `--stage-only` skips checking, so it's quick. `blood load .` checks the whole workspace.
 - The store is in `.blood/`; `--db DIR` puts it somewhere else. Keep it between runs: a warm store is
   what makes the next check fast.
+- The first `blood build` in a linked worktree copies the main checkout's build cache, so it checks only
+  what differs. An explicit `--db` outside the worktree's `.blood/` starts empty.
 - In this repository, Blood uses the `std/` you're editing, not the copy that ships with your compiler.
 - Every command picks up your edits. `--frozen` turns that off, and refuses if a file has changed.
 - `blood --version` names the compiler you are running.

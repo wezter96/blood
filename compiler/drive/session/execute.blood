@@ -562,6 +562,7 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     if (image || private_build) && !inv.frozen && request.mode is .Incremental {
         request.index = .Selection
         request.cache_dir.push(if image { "/image" } else { "/build" })
+        if private_build && !image { let _ = worktree_seed_build(db, request.cache_dir, request) }
     }
     let borrowed = build && can_borrow
     let use_stats = (request.index is .Selection || qv2_accepts_checkout(cmd) || (borrowed && !inv.frozen)) && request.mode is .Incremental

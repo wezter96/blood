@@ -1,0 +1,62 @@
+/// A linked worktree's first build reuses the main checkout's checks and builds what a cold build does.
+namespace blood.drive;
+
+/// `$dir/main` with a build cache, and `$dir/wt`, a linked worktree of it with one changed function.
+priv fn wst_trees(dir: str) -> V2Report needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.json.Bad, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    for tree in ["main", "wt"] {
+        b2b_put("$dir/$tree", "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        b2b_put("$dir/$tree", "src/lib.blood", "namespace app;\nfn a(x: u64) -> u64 { x + 1 }\nfn b(x: u64) -> u64 { a(x) * 2 }\nfn c(x: u64) -> u64 { b(x) + a(x) }\n")
+        let code = if tree == "main" { "7u8" } else { "0u8" }
+        b2b_put("$dir/$tree", "src/app.blood", "namespace app;\nfn main() -> u8 { if c(10) == 34 { 1u8 } else { $code } }\n")
+    }
+    b2b_put("$dir/main", ".git/worktrees/wt/commondir", "../..\n")
+    b2b_put("$dir/main", ".git/worktrees/wt/gitdir", "$dir/wt/.git\n")
+    b2b_put("$dir/wt", ".git", "gitdir: $dir/main/.git/worktrees/wt\n")
+    wst_build("$dir/main", "$dir/main/.blood/store-main", "$dir/main.bin")?
+}
+
+priv fn wst_build(proj: str, db: str, out: str) -> V2Report needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.json.Bad, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    let rep = tgt_run(CliInvocation { db: db.clone(), branch: "main", format: blood.diag.RenderFormat.Json, cmd: Command.Build { entry: "app.main", out: out.clone() } }, proj)?
+    assert rep.code == 0u8
+    std.json.decode<V2Report>(rep.text.trim())?
+}
+
+test "worktree seed: a linked worktree's first build reuses the main checkout's checks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = checkout_resolve(build_scratch()?) ?? fail NotFound {}
+        defer { std.os.remove_all(dir) ?? () }
+        let first = wst_trees(dir)?
+        let cold = wst_build("$dir/wt", "$dir/cold", "$dir/cold.bin")?
+        let seeded = wst_build("$dir/wt", "$dir/wt/.blood/store-main", "$dir/seeded.bin")?
+        assert first.rechecked > 1u64 && cold.rechecked == first.rechecked
+        std.test.assert_eq("rechecked", seeded.rechecked, 1u64)
+        // The worktree's own source runs, and the binary is byte for byte what a cold build makes.
+        assert std.sys.Process.run(std.sys.command("$dir/seeded.bin"))?.status is std.sys.Exit.Code { code: 0 }
+        assert std.sys.Fs.read("$dir/seeded.bin")? == std.sys.Fs.read("$dir/cold.bin")?
+        // Copied, never linked: the two trees share no file.
+        let leaf = ".blood/store-main/k2-cache/build/cursor/objects"
+        assert std.sys.Fs.stat("$dir/main/$leaf")?.file_id() != std.sys.Fs.stat("$dir/wt/$leaf")?.file_id()
+    }
+}
+
+test "worktree seed: a repository that doesn't name the worktree back, or is publishing, seeds nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = checkout_resolve(build_scratch()?) ?? fail NotFound {}
+        defer { std.os.remove_all(dir) ?? () }
+        let first = wst_trees(dir)?
+        assert worktree_main_project("$dir/wt") == .Some("$dir/main")
+        assert worktree_main_project("$dir/wt/src") == .Some("$dir/main/src")
+        assert worktree_main_project("$dir/main") is .None
+        b2b_put("$dir/main", ".git/worktrees/wt/gitdir", "$dir/other/.git\n")
+        assert worktree_main_project("$dir/wt") is .None
+        assert wst_build("$dir/wt", "$dir/wt/.blood/store-main", "$dir/stranger.bin")?.rechecked == first.rechecked
+        std.sys.Fs.remove_tree("$dir/wt/.blood")?
+        b2b_put("$dir/main", ".git/worktrees/wt/gitdir", "$dir/wt/.git\n")
+        let held = std.sys.Fs.open("$dir/main/.blood/store-main/k2-cache/build/cursor/owner", .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move held)
+        std.sys.Fs.lock(held, .Exclusive)?
+        assert wst_build("$dir/wt", "$dir/wt/.blood/store-main", "$dir/busy.bin")?.rechecked == first.rechecked
+    }
+}
