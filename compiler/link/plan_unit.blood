@@ -257,13 +257,14 @@ priv fn plan_frames_for(m: compiler.BirModule, f: compiler.BirFunction, flags: V
         blood.cfg.TempOwn.Static => compiler.BirRegOwn.Static
         blood.cfg.TempOwn.Borrowed { loan } => compiler.BirRegOwn.Borrowed { loan: blood.Ordinal.index(loan).to_u32() }
     } for fl in flags]
-    // Trailing registers synthesized after ownership planning (`lower_switch_tags`, `loop_stride`)
-    // may only be unborrowed scalar/bool values; any other register count mismatch is Malformed.
+    // Trailing registers synthesized after ownership planning (`lower_switch_tags`, `loop_stride`,
+    // `loop_guard`) may only be unborrowed scalar/bool/unit values; any other register count
+    // mismatch is Malformed.
     if regs.len() > f.reg_types.len() { fail std.Malformed { at: regs.len() } }
     for r: u64 in regs.len()..f.reg_types.len() {
         let ty = f.reg_types[r].to_u64()
         if ty >= m.types.len() { fail std.Malformed { at: r } }
-        if !(m.types[ty] is compiler.BirTypeNode.Scalar || m.types[ty] is compiler.BirTypeNode.Bool) { fail std.Malformed { at: r } }
+        if !(m.types[ty] is compiler.BirTypeNode.Scalar || m.types[ty] is compiler.BirTypeNode.Bool || m.types[ty] is compiler.BirTypeNode.Unit) { fail std.Malformed { at: r } }
         if f.counted is Option.Some { value: c } && (r >= c.regs.len() || c.regs[r].borrowed || c.regs[r].needs_zero) { fail std.Malformed { at: r } }
         regs.push(compiler.BirRegOwn.Plain)
     }
@@ -417,7 +418,19 @@ priv fn plan_attach_sig_consts(mut m: compiler.BirModule, unit_refs: Vec<blood.U
     }
 }
 
-/// Planned -> `emit_bir` -> `infer_and_verify_unit` -> the unit's bytes.
+/// `f` with the loops [[blood.cfg.guard_loop_sums]] versions, or `f` itself unless inference then
+/// proves every copied sum: a guard that pays for nothing is never kept.
+priv fn plan_guard_loop_sums(m: compiler.BirModule, move f: compiler.BirFunction) -> compiler.BirFunction {
+    let Option.Some { value: guarded } = blood.cfg.guard_loop_sums(m.types, f) else { return f }
+    try {
+        let proved = blood.prove.infer_and_verify_unit(m, move guarded)?
+        if blood.cfg.loop_sums_proved(proved, f.blocks.len()) { proved } else { f }
+    } catch {
+        blood.prove.BirFault { .. } => f
+    }
+}
+
+/// Planned -> `emit_bir` -> `infer_and_verify_unit` -> `plan_guard_loop_sums` -> the unit's bytes.
 priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move abi_memo: Option<compiler.AbiMemo>, g: blood.cfg.Cfg, type_args: Vec<blood.TyTree>, env: blood.Sigs, has_linear: bool) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
     let f_raw = try { blood.cfg.emit_bir(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
     // `plan_attach_sig_consts` only appends `baked`/`const_order`/`consts`, leaving `abi_memo` valid.
@@ -432,6 +445,7 @@ priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.
         blood.prove.BirFault { kind: blood.prove.VerifyKind.Proof { .. }, origin, .. } => fail blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.Malformed }, site: blood.prove.origin_site(origin) }
         blood.prove.BirFault { kind: blood.prove.VerifyKind.Ownership { rule }, origin, .. } => fail blood.Unsupported { feature: blood.Feature.Ownership, site: blood.prove.origin_site(origin), rule: blood.prove.own_rule_code(rule) }
     }
+    let f = plan_guard_loop_sums(write_env.module, move f)
     let frames = plan_frames_for(write_env.module, f, planned.plan.temps.flags, planned.plan.loans.rows.len().to_u32())?
     let strings: Vec<str> = write_env.module.strings
     let index = compiler.TableIndex.new()

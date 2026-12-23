@@ -1,0 +1,268 @@
+/// Versions a counted loop whose only trap is an accumulator the prover could not bound: one test
+/// of the trip count and the starting values before the loop picks a copy that cannot overflow.
+namespace blood.cfg;
+
+/// Largest loop that is copied, in blocks and in instructions over all of them.
+priv const LG_MAX_BLOCKS: u64 = 16
+priv const LG_MAX_INSTS: u64 = 96
+/// Fewest trips a guard must admit for the copy to be worth its code.
+priv const LG_MIN_TRIPS: u64 = 4096
+/// Shorter runs than this stay in the loop as written: they end before the copy pays for entering it.
+priv const LG_SHORT_TRIPS: u64 = 8
+
+/// A checked `slot += d` in the loop with `d <= step_max`.
+@derive(Copy)
+priv struct LgSum { priv slot: u32, priv ty: u32, priv scalar: compiler.BirScalar, priv step_max: u64 }
+
+priv struct LgPlan { priv shape: LoopShape, priv blocks: Vec<u32>, priv sums: Vec<LgSum> }
+
+priv fn lg_scalar(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<compiler.BirScalar> {
+    if ty.to_u64() >= types.len() { return Option.None }
+    match types[ty.to_u64()] {
+        compiler.BirTypeNode.Scalar { scalar } if !compiler.is_float(scalar) && !compiler.is_signed_int(scalar) && compiler.bit_width(scalar) <= 64 => Option.Some(scalar)
+        _ => Option.None
+    }
+}
+
+priv fn lg_max(scalar: compiler.BirScalar) -> u64 { std.u64.MAX >> (64 - compiler.bit_width(scalar)) }
+
+/// The checked sum block `bi` computes at `ii` and stores back to the slot it read, when its other
+/// operand is a zero-extended narrower integer or a literal.
+priv fn lg_sum(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, bi: u64, ii: u64) -> Option<LgSum> {
+    let insts = f.blocks[bi].insts
+    let compiler.BirOp.Binary { operand_ty, dst, op: compiler.BirBinOp.IntAddChecked, lhs, rhs } = insts[ii].op else { return Option.None }
+    let Option.Some(scalar) = lg_scalar(types, operand_ty) else { return Option.None }
+    let slot: u32 = for k in ii + 1..insts.len() {
+        if insts[k].op is compiler.BirOp.StorePlace { place, src } && src == dst && place.projections.len() == 0 { break place.root }
+    } else { return Option.None }
+    for (cur, step) in [(lhs, rhs), (rhs, lhs)] {
+        let Option.Some((lb, li)) = ls_def(f, cur) else { continue }
+        if lb != bi || li >= ii || !(f.blocks[lb].insts[li].op is compiler.BirOp.LoadPlace { place, .. } && place.projections.len() == 0 && place.root == slot) { continue }
+        let Option.Some((sb, si)) = ls_def(f, step) else { continue }
+        let step_max: u64 = match f.blocks[sb].insts[si].op {
+            compiler.BirOp.Cast { src_ty, kind: compiler.BirCastKind.IntExtendUnsigned, .. } => match lg_scalar(types, src_ty) {
+                Option.Some(from) => lg_max(from)
+                Option.None => continue
+            }
+            compiler.BirOp.Const { value: compiler.BirLiteral.Scalar { bits, .. } } => bits
+            _ => continue
+        }
+        if step_max == 0 { continue }
+        return Option.Some(LgSum { slot, ty: operand_ty, scalar, step_max })
+    }
+    Option.None
+}
+
+/// Most trips over which a sum starting at or below half its range stays in range.
+priv fn lg_trips(s: LgSum) -> u64 { (lg_max(s.scalar) / 2) / s.step_max - 1 }
+
+/// Whether every index on `place` is already proved.
+priv fn lg_place_ok(place: compiler.BirPlace) -> bool {
+    !place.projections.any(|p: compiler.BirProj| -> bool { p is compiler.BirProj.Index { bounds: compiler.Bounds.Checked, .. } })
+}
+
+/// Whether `inst` can be copied and cannot trap: register-only values, no call, no loan or drop.
+priv fn lg_copyable(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst) -> bool {
+    if !(ls_quiet_own(inst.ownership) || inst.ownership is Option.Some(own) && own is compiler.OwnershipOp.Take) { return false }
+    for reg in compiler.local_operands(inst.op).defs {
+        if reg.to_u64() >= f.reg_types.len() || f.reg_types[reg.to_u64()].to_u64() >= types.len() { return false }
+        // A register added after ownership planning may hold no view.
+        let ty = types[f.reg_types[reg.to_u64()].to_u64()]
+        if !(ty is compiler.BirTypeNode.Scalar || ty is compiler.BirTypeNode.Bool || ty is compiler.BirTypeNode.Unit) { return false }
+    }
+    match inst.op {
+        compiler.BirOp.LoadPlace { place, .. } => lg_place_ok(place)
+        compiler.BirOp.StorePlace { place, src } => lg_place_ok(place) && src.to_u64() < f.reg_types.len() && ls_bits_ty(types, f.reg_types[src.to_u64()])
+        compiler.BirOp.TakeSlot => ls_unit_move(types, f, inst)
+        compiler.BirOp.Binary { op, .. } => ls_pure(inst.op) || op is compiler.BirBinOp.IntDivNonZero | compiler.BirBinOp.IntRemNonZero
+            | compiler.BirBinOp.ShlInRange | compiler.BirBinOp.ShrInRange | compiler.BirBinOp.ShlWrap | compiler.BirBinOp.ShrWrap | compiler.BirBinOp.IntMulHigh
+        _ => ls_pure(inst.op)
+    }
+}
+
+priv fn lg_any_fresh(fresh: Vec<bool>, regs: Vec<u32>) -> bool { regs.any(|r: u32| -> bool { fresh[r.to_u64()] }) }
+
+/// Whether code outside `inside` names a register the loop defines: the copy defines its own.
+/// Blocks past the end of `inside` are an earlier loop's copy.
+priv fn lg_escapes(f: compiler.BirFunction, inside: Vec<bool>, fresh: Vec<bool>) -> bool {
+    for bi in 0..f.blocks.len() {
+        if bi < inside.len() && inside[bi] { continue }
+        for inst in f.blocks[bi].insts { if lg_any_fresh(fresh, compiler.local_operands(inst.op).reads) { return true } }
+        match f.blocks[bi].term {
+            compiler.BirTerminator.Branch { cond: r, .. } | compiler.BirTerminator.Switch { discr: r, .. } | compiler.BirTerminator.Return { value: r, .. } => if fresh[r.to_u64()] { return true }
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => ()
+        }
+        if f.counted is Option.Some(own) {
+            if lg_any_fresh(fresh, own.blocks[bi].dead_on_entry) { return true }
+            for row in own.blocks[bi].insts { if lg_any_fresh(fresh, row.dead_uses) || lg_any_fresh(fresh, row.single_use_dead) { return true } }
+        }
+    }
+    false
+}
+
+/// The innermost loop headed at `head` when its accumulators are the only thing in it that can trap
+/// and it leaves only through its header.
+priv fn lg_plan(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, hazard: bool, preds: Vec<Vec<u32>>, head: u32) -> Option<LgPlan> {
+    let Option.Some(shape) = ls_shape(types, f, hazard, preds, head) else { return Option.None }
+    let blocks: Vec<u32> = [bi.to_u32() for bi in 0..f.blocks.len() if shape.inside[bi]]
+    if blocks.len() > LG_MAX_BLOCKS { return Option.None }
+    let insts: u64 = 0
+    for b in blocks { insts += f.blocks[b.to_u64()].insts.len() }
+    if insts > LG_MAX_INSTS { return Option.None }
+    let sums: Vec<LgSum> = []
+    for b in blocks {
+        for to in compiler.successors(f.blocks[b.to_u64()].term) {
+            if b != head && !shape.inside[to.to_u64()] { return Option.None }
+            // A back edge to any other block is an inner loop.
+            if to != head && ls_reach(f, to, Option.Some(head))[b.to_u64()] { return Option.None }
+        }
+        for ii in 0..f.blocks[b.to_u64()].insts.len() {
+            if lg_copyable(types, f, f.blocks[b.to_u64()].insts[ii]) { continue }
+            let Option.Some(sum) = lg_sum(types, f, b.to_u64(), ii) else { return Option.None }
+            if sums.any(|s: LgSum| -> bool { s.slot == sum.slot }) || sum.step_max > lg_max(sum.scalar) / 2 / (LG_MIN_TRIPS + 1) { return Option.None }
+            sums.push(sum)
+        }
+    }
+    if sums.len() == 0 { return Option.None }
+    if f.counted is Option.Some(own) {
+        for s in sums { if !(own.blocks[head.to_u64()].entry[s.slot.to_u64()] is compiler.SlotState.Init) { return Option.None } }
+    }
+    Option.Some(LgPlan { shape, blocks, sums })
+}
+
+priv fn lg_load(mut f: compiler.BirFunction, block: u64, ty: u32, place: compiler.BirPlace) -> u32 {
+    let dst = ls_new_reg(mut f, ty)
+    let at = place.clone()
+    f.blocks[block].insts.push(ls_inst(compiler.BirOp.LoadPlace { dst, place: place.clone() }, Option.Some(compiler.OwnershipOp.Copy { dst, access: compiler.BirMem.Root { at } }), Option.None))
+    dst
+}
+
+/// End `block` with a branch to `then_bb` when `value op limit` and to `else_bb` otherwise, which
+/// is `rare` when only a sum near its limit goes there.
+priv fn lg_branch(mut f: compiler.BirFunction, block: u64, bool_ty: u32, ty: u32, scalar: compiler.BirScalar, value: u32, op: compiler.BirBinOp, limit: u64, then_bb: u32, else_bb: u32, rare: bool) {
+    let top = ls_new_reg(mut f, ty)
+    let cond = ls_new_reg(mut f, bool_ty)
+    f.blocks[block].insts.push(ls_inst(compiler.BirOp.Const { dst: top, value: compiler.BirLiteral.Scalar { scalar, bits: limit } }, Option.None, Option.None))
+    f.blocks[block].insts.push(ls_inst(compiler.BirOp.Binary { operand_ty: ty, dst: cond, op, lhs: value, rhs: top }, Option.None, Option.None))
+    f.blocks[block].term = compiler.BirTerminator.Branch { cond, then_bb, else_bb, weights: if rare { Option.Some(compiler.BirBranchWeights { then_ppm: 10000u32, else_ppm: 1u32 }) } else { Option.None } }
+}
+
+/// Append a block with its ownership rows.
+priv fn lg_push_block(mut f: compiler.BirFunction, move block: compiler.BirBlock, move row: compiler.BlockOwnership) {
+    f.blocks.push(move block)
+    let Option.Some(own) = f.counted else { return }
+    let blocks = own.blocks.clone()
+    blocks.push(move row)
+    f.counted = Option.Some(compiler.FnOwnership { regs: own.regs.clone(), slots: own.slots.clone(), blocks })
+}
+
+/// Copy the planned loop behind its guards: the trip count against its two limits, then one block
+/// per sum testing where it starts. The copy leaves to the same exit, and the original stays as it
+/// was for every start the guard turns away, so the same iteration traps with the same values.
+/// Ownership rows are copied with the instructions.
+priv fn lg_apply(mut f: compiler.BirFunction, p: LgPlan) -> bool {
+    let regs: Vec<u32> = [r.to_u32() for r in 0..f.reg_types.len()]
+    let fresh = Vec.filled(regs.len(), false)
+    for b in p.blocks { for inst in f.blocks[b.to_u64()].insts { for r in compiler.local_operands(inst.op).defs { fresh[r.to_u64()] = true } } }
+    if lg_escapes(f, p.shape.inside, fresh) { return false }
+    let ei = p.shape.enter.to_u64()
+    let head = p.shape.head
+    let old_regs = f.reg_types.len()
+    let old_insts = f.blocks[ei].insts.len()
+    let first = f.blocks.len()
+    let copy_at = first + 1 + p.sums.len()
+    let to_new: Vec<u32> = [b.to_u32() for b in 0..first]
+    for k in 0..p.blocks.len() { to_new[p.blocks[k].to_u64()] = (copy_at + k).to_u32() }
+    let bound = match p.shape.bound_row {
+        Option.Some(BoundRow.Load { place }) => lg_load(mut f, ei, p.shape.ind_ty, place)
+        Option.Some(BoundRow.Const { value }) => {
+            let r = ls_new_reg(mut f, p.shape.ind_ty)
+            f.blocks[ei].insts.push(ls_inst(compiler.BirOp.Const { dst: r, value }, Option.None, Option.None))
+            r
+        }
+        Option.None => p.shape.bound_reg
+    }
+    let trips = lg_trips(p.sums[0])
+    for s in p.sums { if lg_trips(s) < trips { trips = lg_trips(s) } }
+    lg_branch(mut f, ei, p.shape.bool_ty, p.shape.ind_ty, compiler.BirScalar.U64, bound, compiler.BirBinOp.Ge, LG_SHORT_TRIPS, first.to_u32(), head, false)
+    let added = f.blocks[ei].insts.len() - old_insts
+    // The preheader's added rows change no slot, so every guard starts in its end state.
+    let entry: Vec<compiler.SlotState> = []
+    if f.counted is Option.Some(own) {
+        entry = own.blocks[ei].entry.clone()
+        for row in own.blocks[ei].insts { compiler.step_ownership(mut entry, row) }
+    }
+    ls_rebuild_own(mut f, 0, [OwnEdit { block: p.shape.enter, keep: std.u64.MAX, pad: added }], Option.None)
+    lg_push_block(mut f, compiler.BirBlock { id: first.to_u32(), label: "trip_guard", insts: [], term: compiler.BirTerminator.Jump { target: head }, loop_origin: Option.None },
+        compiler.BlockOwnership { dead_on_entry: [], entry: entry.clone(), insts: [ls_no_rc(), ls_no_rc()] })
+    lg_branch(mut f, first, p.shape.bool_ty, p.shape.ind_ty, compiler.BirScalar.U64, bound, compiler.BirBinOp.Le, trips, (first + 1).to_u32(), head, true)
+    for k in 0..p.sums.len() {
+        let s = p.sums[k]
+        let at = first + 1 + k
+        lg_push_block(mut f, compiler.BirBlock { id: at.to_u32(), label: "sum_guard", insts: [], term: compiler.BirTerminator.Jump { target: head }, loop_origin: Option.None },
+            compiler.BlockOwnership { dead_on_entry: [], entry: entry.clone(), insts: [ls_no_rc(), ls_no_rc(), ls_no_rc()] })
+        let start = lg_load(mut f, at, s.ty, compiler.BirPlace { root: s.slot, projections: [] })
+        let next = if k + 1 < p.sums.len() { (at + 1).to_u32() } else { to_new[head.to_u64()] }
+        lg_branch(mut f, at, p.shape.bool_ty, s.ty, s.scalar, start, compiler.BirBinOp.Le, lg_max(s.scalar) / 2, next, head, true)
+    }
+    for r in 0..old_regs { if fresh[r] { regs[r] = ls_new_reg(mut f, f.reg_types[r]) } }
+    let maps = compiler.BirIdMap { regs, slots: [], types: [], defs: [] }
+    for b in p.blocks {
+        let old = f.blocks[b.to_u64()].clone()
+        let term = match compiler.BirIds.map_ids(old.term, maps) {
+            compiler.BirTerminator.Jump { target } => compiler.BirTerminator.Jump { target: to_new[target.to_u64()] }
+            compiler.BirTerminator.Branch { cond: c, then_bb, else_bb, weights } => compiler.BirTerminator.Branch { cond: c, then_bb: to_new[then_bb.to_u64()], else_bb: to_new[else_bb.to_u64()], weights }
+            compiler.BirTerminator.Switch { discr, discr_ty, cases, default_bb } => compiler.BirTerminator.Switch {
+                discr, discr_ty, cases: [compiler.BirSwitchCase { case: c.case, block: to_new[c.block.to_u64()] } for c in cases], default_bb: to_new[default_bb.to_u64()],
+            }
+            other => other
+        }
+        let insts = [compiler.BirInst { ownership: compiler.BirIds.map_ids(i.ownership, maps), origin: i.origin, op: compiler.map_ids(i.op, maps), body_start: i.body_start, body_len: i.body_len } for i in old.insts]
+        let row = match f.counted {
+            Option.Some(own) => own.blocks[b.to_u64()].clone()
+            Option.None => compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: [] }
+        }
+        lg_push_block(mut f, compiler.BirBlock { id: to_new[b.to_u64()], label: old.label, insts, term, loop_origin: old.loop_origin }, compiler.BlockOwnership {
+            dead_on_entry: compiler.mapped_ids(maps.regs, row.dead_on_entry), entry: row.entry,
+            insts: [compiler.InstOwnership {
+                dead_uses: compiler.mapped_ids(maps.regs, i.dead_uses), single_use_dead: compiler.mapped_ids(maps.regs, i.single_use_dead),
+                unused_def: compiler.mapped_optional_id(maps.regs, i.unused_def), changes: i.changes.clone(),
+            } for i in row.insts],
+        })
+    }
+    ls_rebuild_own(mut f, f.reg_types.len() - old_regs, [], Option.None)
+    true
+}
+
+/// `f`, already proof-inferred, with each loop whose accumulators are its only remaining traps
+/// versioned on its trip count and starting values, or `None` when it has none. The result claims
+/// nothing new: the caller infers it again, and keeps it only if [[loop_sums_proved]].
+pub fn guard_loop_sums(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> Option<compiler.BirFunction> {
+    if f.cold || f.budget is Option.Some { return Option.None }
+    let summed = for b in f.blocks {
+        if b.insts.any(|i: compiler.BirInst| -> bool { i.op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. } }) { break true }
+    } else { false }
+    if !summed { return Option.None }
+    let cyclic = ls_cyclic(f)
+    if !cyclic.contains(true) { return Option.None }
+    let preds = ls_preds(f)
+    let hazard = blood.prove.bir_fn_field_alias_hazard(types, f)
+    let plans: Vec<LgPlan> = []
+    for h in 0..f.blocks.len() {
+        if !cyclic[h] || preds[h].len() != 2 { continue }
+        if lg_plan(types, f, hazard, preds, h.to_u32()) is Option.Some(p) { plans.push(p) }
+    }
+    if plans.len() == 0 { return Option.None }
+    let out = f.clone()
+    let any = false
+    for p in plans { if lg_apply(mut out, p) { any = true } }
+    if any { Option.Some(out) } else { Option.None }
+}
+
+/// Whether inference proved every sum in the blocks [[guard_loop_sums]] appended after `first`.
+pub fn loop_sums_proved(f: compiler.BirFunction, first: u64) -> bool {
+    for bi in first..f.blocks.len() {
+        if f.blocks[bi].insts.any(|i: compiler.BirInst| -> bool { i.op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. } }) { return false }
+    }
+    true
+}
