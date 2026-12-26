@@ -88,8 +88,7 @@ priv fn stage_pack_nominals_closure(noms: StageNominals, mut walk: StageWalk) {
 
 /// Digest one stage closure: its bytes and label always, `cc` only for a target-bound stage.
 /// The order `closure ‖ cc ‖ label` keeps every existing `Emit` digest bit-identical.
-priv fn digest_stage_closure(closure: Vec<u8>, label: str, target: StageTarget, cc: CcIdentity) -> blood.Hash {
-    let out = closure.clone()
+priv fn digest_stage_closure(move out: Vec<u8>, label: str, target: StageTarget, cc: CcIdentity) -> blood.Hash {
     if target is StageTarget.Bound { bind.Pack.pack(cc, mut out.items) }
     bind.Pack.pack(label, mut out.items)
     blood.digest(STAGE_CLOSURE_DOMAIN, out.view_of())
@@ -99,7 +98,7 @@ priv fn hash_stage_closure(prog: blood.query.ClosedBundle, graph: StageGraph, no
     let walk = stage_walk(prog, graph, roots)
     stage_pack_nominals_closure(noms, mut walk)
     let reached = walk.work_u.len()
-    (digest_stage_closure(walk.out, label, target, cc), reached)
+    (digest_stage_closure(move walk.out, label, target, cc), reached)
 }
 
 /// The name of one definition the `lint` batch owns, or `None` for any other: a private symbol
