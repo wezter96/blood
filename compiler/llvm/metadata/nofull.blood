@@ -135,7 +135,7 @@ priv fn nofull_struct_row(m: BirModule, def: u32, mut st: CounterScanState) -> O
 /// Field type of a supported single-field struct `buf<T>` wrapper (excluding `std.Box<T>`), or
 /// `Option.None` for any other struct shape. Shared by `nofull_slot_buf_shape`,
 /// `body_is_with_capacity_empty_in`, and `idiom_unwrap_buf_elem`.
-priv fn nofull_buf_wrapper_field(sd: BirStructDef, types: Vec<BirTypeNode>) -> Option<u32> {
+pub fn nofull_buf_wrapper_field(sd: BirStructDef, types: Vec<BirTypeNode>) -> Option<u32> {
     if sd.fields.len() != 1u64 { return Option.None }
     if !(sd.repr is BirRepr.Default | BirRepr.C { .. } | BirRepr.Transparent) { return Option.None }
     if sd.interior_mut || is_std_box_struct(sd.fields, sd.field_ranges, types) { return Option.None }
@@ -826,18 +826,22 @@ priv fn nofull_danger_root(op: BirOp) -> Option<u32> {
     }
 }
 
-/// Single-pass escape check over the whole function; charge failure marks all candidates dead.
+/// A single-entry loop whose sole preheader is predecessor-free block zero cannot
+/// be re-entered after an exit. For wrapped constructors in that case, later borrows
+/// cannot affect the fill. Keep the whole-function check for all other shapes.
 priv fn nofull_escape_free_batch(
     f: BirFunction, ctx: CounterIndex, ops: Vec<BirOp>, mut st: CounterScanState,
-    pending: Vec<NofullPending>, mut ok: Vec<bool>,
+    pending: Vec<NofullPending>, mut ok: Vec<bool>, ph: u64, body_gen: u32,
 ) -> bool {
     if pending.len() == 0u64 { return true }
     if !nofull_ensure_buffers(mut st, ctx.ns) { nofull_kill_all(mut ok); return false }
     if !nofull_charge(mut st, pending.len()) { nofull_kill_all(mut ok); return false }
     let gen = st.nf_esc_mark.alloc(ctx.ns, 1u64, ctx.ns)
     let left = 0u64
+    let entry_fill = ph == 0 && ctx.pred_off.get(1) == 0
     let pi = 0u64
     while pi < pending.len() {
+        if !pending[pi].wrapped { entry_fill = false }
         let su = pending[pi].slot.to_u64()
         if su < ctx.ns {
             st.nf_esc_mark.set(su, gen)
@@ -851,6 +855,7 @@ priv fn nofull_escape_free_batch(
     for b: u64 in 0u64..f.blocks.len() {
         if leftv == 0u64 { return true }
         if !nofull_charge(mut st, 1u64) { nofull_kill_all(mut ok); return false }
+        if entry_fill && b != ph && st.body_mark.get(b) != body_gen { continue }
         let base = ctx.start.get(b)
         let len = f.blocks[b].insts.len()
         for j: u64 in 0u64..len {
@@ -1122,7 +1127,7 @@ priv fn collect_nofull_pushes(
     }
     if pending.len() == 0u64 { return }
     let ok = Vec.filled(pending.len(), true)
-    if !nofull_escape_free_batch(f, ctx, ops, mut st, pending, mut ok) { return }
+    if !nofull_escape_free_batch(f, ctx, ops, mut st, pending, mut ok, ph, body_gen) { return }
     if st.nofull_rem == 0u64 { return }
     let i = 0u64
     while i < pending.len() {
@@ -1322,6 +1327,32 @@ pub fn body_is_with_capacity_empty_in(f: BirFunction, types: Vec<BirTypeNode>, s
         return body_is_with_capacity_empty_core(f, types, elem, 0u32)
     }
     false
+}
+
+/// Body-local part of the constructor proof. The pair names the return type and the
+/// buffer type in this unit. A struct still needs its current layout checked by the linker.
+pub fn with_capacity_candidate(f: BirFunction, types: Vec<BirTypeNode>) -> Option<(u32, u32)> {
+    let ret = f.return_type
+    if f.params.len() != 1 || !wc_is_u64(types, f.params[0].ty) || ret.to_u64() >= types.len() { return .None }
+    if types[ret] is BirTypeNode.Buf {
+        if body_is_with_capacity_empty_in(f, types, []) { return .Some((ret, ret)) }
+    } else if types[ret] is BirTypeNode.Struct { def } {
+        if f.blocks.len() > WC_MAX_BLOCKS { return .None }
+        for block in f.blocks {
+            if block.insts.len() > WC_MAX_OPS { return .None }
+            for inst in block.insts {
+                if inst.op is BirOp.MakeStruct { struct_hash, fields, .. } && struct_hash == def && fields.len() == 1 {
+                    if fields[0].to_u64() >= f.reg_types.len() { return .None }
+                    let field = f.reg_types[fields[0]]
+                    if field.to_u64() >= types.len() { return .None }
+                    let BirTypeNode.Buf { elem } = types[field] else { return .None }
+                    if body_is_with_capacity_empty_core(f, types, elem, field) { return .Some((ret, field)) }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
 }
 
 priv fn body_is_with_capacity_empty_core(
@@ -1538,12 +1569,17 @@ priv fn body_is_with_capacity_empty_core(
                 BirOp.TakeSlot { dst, slot } => {
                     if slot.to_u64() >= ns { return false }
                     if f.reg_types[dst.to_u64()] != f.slots[slot.to_u64()].ty { return false }
-                    if !st.has_buf_slot || slot != st.buf_slot || st.buf_state is WcBufState.None { return false }
                     let own_ok = match inst.ownership {
-                        Option.Some(OwnershipOp.Take { dst: od, access }) => od == dst && nofull_mem_whole_at(access, st.buf_slot),
+                        Option.Some(OwnershipOp.Take { dst: od, access }) => od == dst && nofull_mem_whole_at(access, slot),
                         _ => false,
                     }
                     if !own_ok { return false }
+                    // The unit-valued if in Vec.with_capacity can end in a TakeSlot.
+                    if wc_is_unit(types, f.slots[slot.to_u64()].ty) {
+                        regs[dst.to_u64()] = WcReg.Other
+                        continue
+                    }
+                    if !st.has_buf_slot || slot != st.buf_slot || st.buf_state is WcBufState.None { return false }
                     regs[dst.to_u64()] = WcReg.TakenBuf { state: st.buf_state, elem_ty: st.buf_elem_ty }
                     st.buf_state = WcBufState.None
                 },

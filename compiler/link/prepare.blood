@@ -106,6 +106,8 @@ pub struct DirectEmitEnv {
     /// (`compiler.body_switch_arm_inline`, issue #1308). Kept off `CalleeAbi` so incremental
     /// query projection (`Facet.Abi`) preserves zero slope when a callee body adds a sibling call.
     switch_arm_inline_ids: Set<UnitId> = Set.new(),
+    /// Constructor proofs checked against the current closed layouts before freezing.
+    with_capacity_empty_ids: Set<UnitId> = Set.new(),
 }
 
 /// The env a constant's unit input reads: only its nominal layouts.
@@ -627,6 +629,52 @@ pub fn failure_set_from_sig(row: u64, env: blood.Sigs) -> Option<FailureSet> fai
     }
     if forwards_fails { error_types.push(cx_intern_compact(mut cx, compiler.BirTypeNode.Unit)) }
     Option.Some(FailureSet { result_layout: layout_id_content(result_hash(env.defs[row])), ok_type, error_types, group: [], types: cx.types, defs: cx.layout_defs })
+}
+
+/// Compare the proved buffer and the current ABI or wrapper field in one compact
+/// type table. Their local indices (including nominal element definitions) are unrelated.
+priv fn capacity_buffer_matches(
+    types: Vec<compiler.BirTypeNode>, refs: Vec<Option<DefRef>>, field: u32,
+    local: Vec<compiler.BirTypeNode>, defs: Vec<LayoutId>, ty: u32,
+) -> bool {
+    if ty.to_u64() >= local.len() || !(local[ty] is compiler.BirTypeNode.Buf) { return false }
+    let b = DirectState {}
+    let actual = try { db_ty(mut b, DirectEmitEnv {}, types, refs, field, .Compact, 0)? } catch {
+        compiler.BodyGap { .. } => return false
+    }
+    let lk = DbTyLookup {}
+    let .Some(expected) = db_lookup_ty(b, local, DbDefs.Layouts { rows: defs.view_of() }, ty, mut lk) else { return false }
+    actual == expected
+}
+
+/// Only body-local indices survive scan caching. Validate them against the current
+/// closed return type before the proof enters the frozen callee dependency digest.
+pub fn capacity_proved(
+    candidate: (u32, u32), types: Vec<compiler.BirTypeNode>, refs: Vec<Option<DefRef>>,
+    abi: CalleeAbi, nominals: Vec<NominalLayout>, mut index: Map<LayoutId, u64>,
+) -> bool {
+    let (ret, field) = candidate
+    if ret.to_u64() >= types.len() || abi.return_type.to_u64() >= abi.types.len() { return false }
+    if abi.params.len() != 1 || abi.params[0].ty.to_u64() >= abi.types.len() { return false }
+    if !(abi.types[abi.params[0].ty] is compiler.BirTypeNode.Scalar { scalar: .U64 }) { return false }
+    if types[ret] is compiler.BirTypeNode.Buf {
+        return ret == field && capacity_buffer_matches(types, refs, field, abi.types, abi.defs, abi.return_type)
+    }
+    let compiler.BirTypeNode.Struct { def } = types[ret] else { return false }
+    if def.to_u64() >= refs.len() { return false }
+    let .Some(.Layout { id }) = refs[def] else { return false }
+    let compiler.BirTypeNode.Struct { def: slot } = abi.types[abi.return_type] else { return false }
+    if slot.to_u64() >= abi.defs.len() || abi.defs[slot] != id { return false }
+    if index.len() == 0 {
+        for i in 0..nominals.len() { index.insert(nominal_layout_id(nominals[i]), i) }
+    }
+    let .Some(at) = index.lookup(id) else { return false }
+    if at >= nominals.len() { return false }
+    let NominalLayout.Struct { id: actual, fields, field_ranges, types: local, defs, repr, interior_mut, .. } = nominals[at] else { return false }
+    if actual != id || fields.len() != 1 { return false }
+    let sd = compiler.BirStructDef { def, fields: fields.clone(), field_ranges: field_ranges.clone(), repr, interior_mut }
+    let .Some(ty) = compiler.nofull_buf_wrapper_field(sd, local) else { return false }
+    capacity_buffer_matches(types, refs, field, local, defs, ty)
 }
 
 pub fn callee_abi_of(id: UnitId, f: compiler.BirFunction, refs: Vec<Option<DefRef>>, types: Vec<compiler.BirTypeNode>) -> CalleeAbi fails { compiler.BodyGap } {

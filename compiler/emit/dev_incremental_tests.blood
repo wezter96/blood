@@ -3694,3 +3694,45 @@ test "dev_lock and dev_unlock route lock and close through ambient std.sys.Fs" {
         }
     }
 }
+
+test "a cached capacity candidate must still match the current wrapper and change caller receipts" {
+    let id = efc_test_layout(4)
+    let types: Vec<compiler.BirTypeNode> = [.Struct { def: 1 }, .Scalar { scalar: .U8 }, .Buf { elem: 1 }]
+    let refs: Vec<Option<blood.link.DefRef>> = [.None, .Some(.Layout { id })]
+    let table = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let uid = table.callees[0].id
+    let abi = blood.link.CalleeAbi {
+        id: uid, params: [compiler.BirFnParam { ty: 1, convention: .Read }], return_type: 0,
+        caller_site: false, types: [.Struct { def: 0 }, .Scalar { scalar: .U64 }], defs: [id],
+    }
+    let index = Map.new<blood.link.LayoutId, u64>()
+    let field = compiler.BirField { name: "items", ty: 1 }
+    for i in 0..8 {
+        let repr: compiler.BirRepr = if i == 1 { .Union } else if i == 2 { .Tag { tag: .U8 } } else { .Default }
+        let elem: compiler.BirScalar = if i == 3 { .U64 } else { .U8 }
+        let local: Vec<compiler.BirTypeNode> = [.Scalar { scalar: elem }, .Buf { elem: 0 }]
+        let fields: Vec<compiler.BirField> = if i == 4 { [field.clone(), field.clone()] } else if i == 5 { [compiler.BirField { name: "items", ty: 0 }] } else { [field.clone()] }
+        let nom = blood.link.NominalLayout.Struct {
+            id, fields, field_ranges: [if i == 6 { .Some(compiler.STD_BOX_FIELD_RANGE) } else { .None }],
+            types: local, defs: [], repr, interior_mut: i == 7,
+        }
+        assert blood.link.capacity_proved((0, 2), types, refs, abi, [nom], mut index) == (i == 0)
+    }
+    table.callees[0].abi = abi
+    let labels = Map.new<blood.link.UnitId, str>()
+    let caller = ed_dummy_fn_unit("caller", 21)
+    caller.refs = [.Some(.Unit { id: uid })]
+    let insts = Map.new<blood.link.UnitId, blood.Hash>()
+    let (_, _, plain) = emit_fn_shards_from_units(table, [caller.clone()], insts, .Release)
+    let (before, _) = emit_callee_dep_digest_ref(table.callees[0], labels)
+    table.callees[0].with_capacity_empty = true
+    let (after, roots) = emit_callee_dep_digest_ref(table.callees[0], labels)
+    assert before != after && roots == [id]
+    let (_, _, proved) = emit_fn_shards_from_units(table, [caller.clone()], insts, .Release)
+    assert plain[0].spec_digest != proved[0].spec_digest
+    table.nominals[0] = .Struct { id, fields: [field], field_ranges: [.None], types: [.Scalar { scalar: .U8 }, .Buf { elem: 0 }], defs: [] }
+    let (_, _, changed) = emit_fn_shards_from_units(table, [caller], insts, .Release)
+    assert proved[0].spec_digest != changed[0].spec_digest
+    let ctx = emit_direct_worker_ctx_from_table(move table)?
+    assert ctx.env.with_capacity_empty_ids.contains(uid)
+}
