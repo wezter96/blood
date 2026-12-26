@@ -43,11 +43,11 @@ priv fn sct_instance(qualified: str) -> Option<compiler.SymbolName> {
 /// roots that way stays recognized as a compiler.
 test "stage_cone: a generic stage root binds through every instance of it" {
     let idx = Map.new<str, Vec<u64>>()
-    stage_index_unit(mut idx, sct_instance("blood.query.front_run_sig"), 4u64)
-    stage_index_unit(mut idx, Option.Some(compiler.public_symbol("blood.check.check_subject_with_sig")), 5u64)
-    stage_index_unit(mut idx, sct_instance("blood.query.front_run_sig"), 9u64)
-    stage_index_unit(mut idx, Option.Some(compiler.private_symbol("compiler/query/stage/types.blood", "blood.query.front_run_types")), 6u64)
-    stage_index_unit(mut idx, Option<compiler.SymbolName>.None, 7u64)
+    stage_index_unit(stage_root_names(), mut idx, sct_instance("blood.query.front_run_sig"), 4u64)
+    stage_index_unit(stage_root_names(), mut idx, Option.Some(compiler.public_symbol("blood.check.check_subject_with_sig")), 5u64)
+    stage_index_unit(stage_root_names(), mut idx, sct_instance("blood.query.front_run_sig"), 9u64)
+    stage_index_unit(stage_root_names(), mut idx, Option.Some(compiler.private_symbol("compiler/query/stage/types.blood", "blood.query.front_run_types")), 6u64)
+    stage_index_unit(stage_root_names(), mut idx, Option<compiler.SymbolName>.None, 7u64)
     assert stage_root_units(idx, stage_roots_sig()[0]).eq([4u64, 9u64])
     assert stage_root_units(idx, "blood.check.check_subject_with_sig").eq([5u64])
     assert stage_root_units(idx, "blood.query.front_run_types").len() == 0
@@ -56,7 +56,7 @@ test "stage_cone: a generic stage root binds through every instance of it" {
     let at: u64 = 0
     for name in stage_root_table() {
         let sym = if name.starts_with("blood.query.") { sct_instance(name) } else { Option.Some(compiler.public_symbol(name)) }
-        stage_index_unit(mut indexed, sym, at)
+        stage_index_unit(stage_root_names(), mut indexed, sym, at)
         at = at + 1
     }
     // `blood.query.body_run_waves` roots both `Access` (K2's `.Access` handler) and `Body`.
@@ -75,15 +75,15 @@ test "stage_cone: a close symbol binds by its name without the package prefix or
     assert stage_root_name("std.Vec.len${spec}") == "std.Vec.len"
 
     let idx = Map.new<str, Vec<u64>>()
-    stage_index_unit(mut idx, Option.Some(compiler.public_symbol("blood:blood.query.front_run_sig${spec}")), 3u64)
-    stage_index_unit(mut idx, Option.Some(compiler.public_symbol("blood:blood.query.front_run_sig#00")), 8u64)
+    stage_index_unit(stage_root_names(), mut idx, Option.Some(compiler.public_symbol("blood:blood.query.front_run_sig${spec}")), 3u64)
+    stage_index_unit(stage_root_names(), mut idx, Option.Some(compiler.public_symbol("blood:blood.query.front_run_sig#00")), 8u64)
     assert stage_root_units(idx, stage_roots_sig()[0]).eq([3u64, 8u64])
 
     let indexed = Map.new<str, Vec<u64>>()
     let at: u64 = 0
     for name in stage_root_table() {
         let sym = if name.starts_with("blood.query.") { "blood:${name}${spec}" } else { "blood:${name}" }
-        stage_index_unit(mut indexed, Option.Some(compiler.public_symbol(sym)), at)
+        stage_index_unit(stage_root_names(), mut indexed, Option.Some(compiler.public_symbol(sym)), at)
         at = at + 1
     }
     assert stage_roots(indexed) is StageRoots.Compiler { .. }
@@ -118,15 +118,15 @@ test "stage_cone: emit_closed_shards root matches K2 name and rejects legacy or 
     let at: u64 = 0
     for name in stage_root_table() {
         if name != "blood.emit.emit_closed_shards" {
-            stage_index_unit(mut base, Option.Some(compiler.public_symbol("blood:${name}")), at)
+            stage_index_unit(stage_root_names(), mut base, Option.Some(compiler.public_symbol("blood:${name}")), at)
         }
         at = at + 1
     }
-    stage_index_unit(mut base, Option.Some(compiler.public_symbol("blood:blood.drive.emit_closed_shards")), 89u64)
-    stage_index_unit(mut base, Option.Some(compiler.public_symbol("blood:blood.emit.emit_closed_shards_v1_legacy")), 90u64)
-    stage_index_unit(mut base, Option.Some(compiler.public_symbol("blood:blood.emit.emit_receipt_shards")), 91u64)
+    stage_index_unit(stage_root_names(), mut base, Option.Some(compiler.public_symbol("blood:blood.drive.emit_closed_shards")), 89u64)
+    stage_index_unit(stage_root_names(), mut base, Option.Some(compiler.public_symbol("blood:blood.emit.emit_closed_shards_v1_legacy")), 90u64)
+    stage_index_unit(stage_root_names(), mut base, Option.Some(compiler.public_symbol("blood:blood.emit.emit_receipt_shards")), 91u64)
     assert stage_roots(base) is StageRoots.Missing { name: "blood.emit.emit_closed_shards" }
-    stage_index_unit(mut base, Option.Some(compiler.public_symbol("blood:blood.emit.emit_closed_shards")), 92u64)
+    stage_index_unit(stage_root_names(), mut base, Option.Some(compiler.public_symbol("blood:blood.emit.emit_closed_shards")), 92u64)
     assert stage_roots(base) is StageRoots.Compiler { emit, .. } && emit.contains(92u64)
 }
 
@@ -561,4 +561,17 @@ test "stage_cone: stage_walk distinguishes equal-hash callees by walk-local ordi
     let walk_out_of_bounds = stage_walk(bundle_aba, stage_graph(bundle_aba), [99, 0])
     assert walk_out_of_bounds.work_u.len() == walk_aba.work_u.len()
     assert walk_out_of_bounds.out.view_of().eq(walk_aba.out.view_of())
+}
+
+test "stage_cone: index only roots, including both names of a query slot" {
+    let roots = stage_root_names()
+    let idx = Map.new<str, Vec<u64>>()
+    let slot = stage_query_root_slots()[0]
+    stage_index_unit(roots, mut idx, sct_instance("blood:blood.query.unrelated#00"), 0u64)
+    stage_index_unit(roots, mut idx, sct_instance("std.Vec.len#00"), 1u64)
+    stage_index_unit(roots, mut idx, sct_instance(slot.current), 2u64)
+    stage_index_unit(roots, mut idx, sct_instance("blood:${slot.next}#ab"), 3u64)
+    assert idx.len() == 2u64
+    assert stage_resolve_query_roots(idx, stage_query_root_slots()).eq([2u64, 3u64])
+    assert stage_roots(idx) is StageRoots.NotACompiler
 }
