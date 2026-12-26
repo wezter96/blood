@@ -504,7 +504,7 @@ test "str_equal agrees across SSO and heap spellings of the same bytes" {
 test "a str appends itself at the SSO and heap boundaries" {
     let (zp, _, _) = rt_str_parts("z")
     let place: u64 = rt_alloc(24u64)
-    for n in [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 22u64, 23u64, 24u64, 40u64] {
+    for n in [0u64, 1u64, 7u64, 8u64, 15u64, 16u64, 22u64, 23u64, 24u64, 40u64, 8100u64] {
         cell_store_at<str>(place, move str_with_capacity(n + 8u64, 0u64))
         for i in 0..n {
             let one: str = str_push_bytes(place, zp, 1u64, 0u64)
@@ -1251,4 +1251,23 @@ test "str_push_slow_place appends SSO cells in place and grows empty, SSO, and h
 
     rt_free(place)
     rt_free(src)
+}
+
+test "large string growth keeps contents, trailing guard and one charge per growth" {
+    let s = str_with_capacity(8192u64, 0u64)
+    s.push("prefix")
+    let before = std.perf.heap_allocs()
+    str_reserve(mut s, 8192u64, 0u64)
+    assert std.perf.heap_allocs() == before + 1u64
+    let cap = str_cap(mut s)
+    let (ptr, _, _) = rt_str_parts(s)
+    assert cap >= 8198u64 && s == "prefix" && rt_load_u64(ptr, cap) == 0u64
+    for _i in s.len..cap { s.push("x") }
+    let ready = std.perf.heap_allocs()
+    s.push("tail")
+    assert std.perf.heap_allocs() == ready + 1u64
+    let grown = str_cap(mut s)
+    let (data, _, _) = rt_str_parts(s)
+    assert grown >= cap + 4u64 && rt_load_u64(data, grown) == 0u64
+    assert s.len == cap + 4u64 && s.starts_with("prefix") && s.ends_with("xtail")
 }
