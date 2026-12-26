@@ -2660,6 +2660,7 @@ test "body_is_with_capacity_empty_in accepts Vec<u64>, Vec<u8>, and raw buf<u64>
     let f_u8 = wc_fn(u8_spec)
     verify_fn(m.clone(), f_u8.clone())?
     assert body_is_with_capacity_empty_in(f_u8, types, structs)
+    assert with_capacity_candidate(f_u8, types) == Option.Some((7u32, 4u32))
 
     let load_spec = wc_spec()
     load_spec.take_load = true
@@ -2672,6 +2673,7 @@ test "body_is_with_capacity_empty_in accepts Vec<u64>, Vec<u8>, and raw buf<u64>
     let f_raw = wc_fn(raw_spec)
     verify_fn(m.clone(), f_raw.clone())?
     assert body_is_with_capacity_empty_in(f_raw, types, structs)
+    assert with_capacity_candidate(f_raw, types) == Option.Some((3u32, 3u32))
 
     let raw_u8_spec = wc_spec()
     raw_u8_spec.wrapped = false
@@ -2699,6 +2701,7 @@ test "body_is_with_capacity_empty_in accepts Vec<u64>, Vec<u8>, and raw buf<u64>
         }
     }
     assert !body_is_with_capacity_empty_in(bad_new_cap, types, structs)
+    assert with_capacity_candidate(bad_new_cap, types) is Option.None
 
     let bad_used = wc_fn(wc_spec())
     let grow_op2 = bad_used.blocks[2u32].insts[0u32].op
@@ -2762,6 +2765,11 @@ test "body_is_with_capacity_empty_in accepts Vec<u64>, Vec<u8>, and raw buf<u64>
     }
     verify_fn(m.clone(), unit_take.clone())?
     assert body_is_with_capacity_empty_in(unit_take, types, structs)
+    let BirOp.LoadPlace { dst, .. } = unit_take.blocks[3].insts[0].op else { assert false; return }
+    unit_take.blocks[3].insts[0].op = .TakeSlot { dst, slot: 2 }
+    assert with_capacity_candidate(unit_take, types) == Option.Some((6u32, 3u32))
+    unit_take.blocks[3].insts[0].ownership = .None
+    assert with_capacity_candidate(unit_take, types) is Option.None
 
     let drop_buf = wc_fn(wc_spec())
     let drop_buf_insts: Vec<BirInst> = [quiet_inst(BirOp.DropSlot { slot: 1u32 })]
@@ -3087,6 +3095,23 @@ priv fn wc_replace_push_place(mut f: BirFunction, place: BirPlace) {
             }
         }
     }
+}
+
+test "a borrow after a Vec fill is harmless only if it cannot reach the loop" {
+    let m = wc_loop_module()
+    let f = wc_loop_fn(wc_loop_spec(77, true, true, true))
+    let dst = nf_add_reg(mut f, 1)
+    let borrow = quiet_inst(BirOp.Call { dst, callee: 78, args: [.ByPlace { place: nf_place(1), convention: .Inout }] })
+    f.blocks[4].insts.push(borrow.clone())
+    assert wc_loop_count(f, m, [77]) == 1
+    assert wc_loop_count(f, m, []) == 0
+    f.blocks[4].term = .Jump { target: 0 }
+    assert wc_loop_count(f, m, [77]) == 0
+    let before = wc_loop_fn(wc_loop_spec(77, true, true, true))
+    let reg = nf_add_reg(mut before, 1)
+    assert reg == dst
+    before.blocks[0].insts.push(borrow)
+    assert wc_loop_count(before, m, [77]) == 0
 }
 
 test "bounded_loop_counters_full proves with_capacity Vec and raw buf loops including 1-hop range copies" {

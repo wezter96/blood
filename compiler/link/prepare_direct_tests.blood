@@ -1599,3 +1599,32 @@ test "db_ty_with memoizes branching diamonds, rejects branching cycles, and enfo
     assert cm2[0] is DbTyMemo.Empty && cm2[1] is DbTyMemo.Empty
     let _ = db_ty_with(mut bc2, env, cyc2, drefs, 2u32, TyWalk.Compact, 0u32, false, mut cm2)?
 }
+
+test "direct callees forward capacity proofs for raw buffers and Vec wrappers only when marked" {
+    let env = DirectEmitEnv {}
+    let layout = layout_id_content(blood.zero_hash())
+    let types: Vec<compiler.BirTypeNode> = [.Scalar { scalar: .U64 }, .Scalar { scalar: .U8 }, .Buf { elem: 1 }, .Struct { def: 0 }]
+    env.nominal_by_id.insert(layout, NominalLayout.Struct {
+        id: layout, fields: [compiler.BirField { name: "items", ty: 2 }], field_ranges: [.None], types: types.clone(), defs: [layout],
+    })
+    let self_id = unit_id_name(fixture_symbol(blood.zero_hash()))
+    let b = DirectState {}
+    for ret in [2u32, 3u32] {
+        let id = unit_id_name(fixture_symbol(blood.Hash { a: ret.to_u64(), b: 0, c: 0, d: 0 }))
+        env.callee_by_id.insert(id, CalleeAbi {
+            id, params: [compiler.BirFnParam { ty: 0, convention: .Read }], return_type: ret,
+            caller_site: false, types: types.clone(), defs: [layout],
+        })
+        let .Some(abi) = env.callee_by_id.get_view(id) else { assert false; return }
+        let index = Map.new<LayoutId, u64>()
+        let .Some(nominal) = env.nominal_by_id.get_cloned(layout) else { assert false; return }
+        assert capacity_proved((ret, 2), types, [.Some(.Layout { id: layout })], abi, [nominal], mut index)
+        db_callee(mut b, env, id)?
+    }
+    let lk = DbTyLookup {}
+    let plain = db_finish_callees(b, env, self_id, mut lk)?
+    assert plain.len() == 2 && !plain[0].with_capacity_empty && !plain[1].with_capacity_empty
+    for id in b.callees { let _ = env.with_capacity_empty_ids.insert(id) }
+    let marked = db_finish_callees(b, env, self_id, mut lk)?
+    assert marked.len() == 2 && marked[0].with_capacity_empty && marked[1].with_capacity_empty
+}
