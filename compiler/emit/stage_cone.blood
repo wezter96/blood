@@ -321,28 +321,47 @@ priv fn stage_emit_roots(prog: blood.query.ClosedBundle, named: Vec<u64>) -> Vec
     out
 }
 
-/// Each public unit of `prog` by the function it is, in unit order. A generic root
+/// Include both spellings of every query slot, just as [[stage_resolve_query_roots]] does.
+priv fn stage_root_names() -> Set<str> {
+    let names = stage_root_table()
+    let slots = stage_query_root_slots()
+    let roots = Set.with_capacity<str>(names.len() + slots.len())
+    for name in move names { let _ = roots.insert(move name) }
+    for slot in slots { let _ = roots.insert(slot.next.clone()) }
+    roots
+}
+
+/// Each public stage root of `prog` by name, in unit order. A generic root
 /// (`blood.query.*<R: Reads>`) is closed only as instances (`close_symbol` names
 /// `<pkg>:<name>#<hash>`, and `inst` carries any instantiation args); every instance is filed
 /// under `<name>` (`stage_root_name`), so indexing plain names alone would leave it unbound.
 pub fn stage_public_index(prog: blood.query.ClosedBundle) -> Map<str, Vec<u64>> {
     let out: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
-    for i in 0..prog.units.len() { stage_index_unit(mut out, prog.units[i].unit.symbol, i) }
+    let roots = stage_root_names()
+    for i in 0..prog.units.len() { stage_index_unit(roots, mut out, prog.units[i].unit.symbol, i) }
     out
 }
 
-/// Files unit `i` under the function it is when `symbol` is public, instance or not.
-priv fn stage_index_unit(mut out: Map<str, Vec<u64>>, symbol: Option<compiler.SymbolName>, i: u64) {
-    if symbol is Option.Some { value: compiler.SymbolName.Public { qualified, .. } } { out.push_entry<str, u64>(stage_root_name(qualified), i) }
+/// Probe the borrowed name before copying a key into the index.
+priv fn stage_index_unit(roots: Set<str>, mut out: Map<str, Vec<u64>>, symbol: Option<compiler.SymbolName>, i: u64) {
+    if symbol is Option.Some { value: compiler.SymbolName.Public { qualified, .. } } {
+        let (lo, hi) = stage_root_span(qualified)
+        if roots.contains(qualified[lo..hi]) { out.push_entry<str, u64>(qualified[lo..hi].clone(), i) }
+    }
 }
 
 /// The function a public symbol names: `qualified` without the `<pkg>:` prefix written outside
 /// `std` (through the first `:`) or the `#<hash>` baked into a specialization (from the first `#`).
 /// A plain name without either is returned whole.
-priv fn stage_root_name(qualified: str) -> str {
+priv fn stage_root_span(qualified: str) -> (u64, u64) {
     let colon = std.text.find_byte_in(qualified, 0u64, qualified.len, ':')
     let lo: u64 = if colon < qualified.len { colon + 1u64 } else { 0u64 }
     let hi = std.text.find_byte_in(qualified, lo, qualified.len, '#')
+    (lo, hi)
+}
+
+priv fn stage_root_name(qualified: str) -> str {
+    let (lo, hi) = stage_root_span(qualified)
     qualified[lo..hi].clone()
 }
 
