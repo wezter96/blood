@@ -513,10 +513,35 @@ pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str {
     str_push_slow_place(place, q, n, site)
 }
 
+/// Grow an owned, uncached host block, or return zero to keep the allocate/copy path.
+/// As in [[str_alloc]], the capacity excludes the guard. The buffer allocator checks
+/// sanitizer and platform eligibility and owns the charge, guard and failure trap.
+@overflow(trap)
+priv fn str_try_realloc(p: u64, cap: u64, total: u64, site: u64) -> (u64, u64) {
+    if cap <= BUF_CACHE_CLASS_MAX - BUF_GUARD_BYTES || total <= cap ||
+        std.os.target_os() >= 2u8 || (p & 7u64) != 0u64 { return (0u64, 0u64) }
+    let usable = buf_bytes_cap(total)
+    let flags = tls_get(TLS_FLAGS)
+    if !buf_reallocs_flags(p, cap, usable, 1u64, 1u64, flags) { return (0u64, 0u64) }
+    (buf_resize_realloc(p, usable, BUF_CLASS_UNCACHED, 1u64, site, flags), usable)
+}
+
 /// Rebuild continuation split out of [[str_push_slow_place]] so inline SSO appends that still fit
 /// within 23 bytes stay a zero-frame leaf with no callee-saved register spills.
 @cold
 priv fn str_push_grow(p: u64, len: u64, cap: u64, q: u64, n: u64, site: u64) -> str {
+    // A self-append or slice can still read the old block. Only resize if the
+    // source lies entirely outside it, including its trailing guard.
+    if p != 0u64 && cap.to_i64() > 0i64 && len <= cap && len < BUF_CAP_LIMIT && n < BUF_CAP_LIMIT - len {
+        let separate = if q < p { n <= p - q } else { q - p >= cap + BUF_GUARD_BYTES }
+        if separate {
+            let (fresh, usable) = str_try_realloc(p, cap, len + n, site)
+            if fresh != 0u64 {
+                str_copy_to(fresh + len, q, n)
+                return rt_str_from_parts(fresh, len + n, usable)
+            }
+        }
+    }
     let out = if len == 0 {
         str_copy_bytes(q, n, site)
     } else {
@@ -647,7 +672,7 @@ pub fn str_clear(mut s: str) {
 /// existing bytes and length intact.
 ///
 /// - Heap-owned (`cap.to_i64() > 0` and `data != 0`): returns unchanged when `len <= cap` and
-///   `len + spare <= cap`; otherwise allocates a class-sized block for `len + spare` via
+///   `len + spare <= cap`; otherwise tries [[str_try_realloc]] before falling back to
 ///   [[str_alloc]], copies `0..len`, frees the old block, and writes the new header in place.
 /// - Inline SSO, empty, static (`cap == 0`), or borrowed (`STR_CAP_BORROWED`): returns unchanged
 ///   when `len + spare <= 23` (fits inline with no heap allocation); otherwise allocates a block
@@ -669,6 +694,12 @@ pub fn str_reserve(mut s: str, spare: u64, site: u64) {
     let is_heap: bool = cap.to_i64() > 0i64 && p != 0u64;
     if is_heap {
         if len <= cap && total <= cap { return () }
+        let (grown, room) = str_try_realloc(p, cap, total, site)
+        if grown != 0u64 {
+            rt_store_u64(slot, STR_DATA * 8u64, grown)
+            rt_store_u64(slot, STR_CAP * 8u64, room)
+            return ()
+        }
     } else if total <= 23u64 {
         return ()
     }
